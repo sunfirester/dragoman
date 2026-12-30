@@ -17,11 +17,12 @@ import urllib.parse
 from typing import Callable, NamedTuple, Optional
 
 import capabilities
+import envfile
 import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -219,6 +220,13 @@ SPEC = [
             "and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear "
             "ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, "
             "`docs/mobilityexpress.md`)."),
+    Setting("SWITCH_TYPE", None, "general", None,
+            "Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings "
+            "(\"Settings in a file\", above).", empty_ok=True),
+    Setting("SWITCH_HOST", None, "general", None, "For its `..._HOST`.", empty_ok=True),
+    Setting("SWITCH_USER", None, "general", None, "For its `..._USER`.", empty_ok=True),
+    Setting("SWITCH_PASSWORD", None, "general", None, "For its `..._PW`, or `SNMP_COMMUNITY`.", secret=True, empty_ok=True),
+    Setting("SWITCH_UPLINK", None, "general", None, "For its `..._UPLINK`.", empty_ok=True),
     Setting("DEVICE_MAC", None, "all", mac,
             "The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network "
             "may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's "
@@ -724,7 +732,7 @@ SPEC = [
 ]
 
 BY_NAME = {s.name: s for s in SPEC}
-SCOPES = {"all": "all", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
+SCOPES = {"all": "all", "general": "most", "real": "all but sim", "sim": "sim", "cisco": "cisco", "routeros": "routeros",
           "swos": "swos", "swos_full": "swos_full", "swos_any": "swos, swos_full", "tplink": "tplink", "zyxel": "zyxel", "netgear_web": "netgear_web", "horaco": "horaco", "rtlplayground": "rtlplayground", "junos": "junos", "fastiron": "fastiron", "edgeswitch": "edgeswitch", "sg350": "sg350",
           "sg200": "sg200", "netgear_nsdp": "netgear_nsdp", "snmp": "snmp", "engenius": "engenius",
           "mobilityexpress": "mobilityexpress", "linuxbridge": "linuxbridge", "homeplug": "homeplug", "image": "health check"}
@@ -762,7 +770,8 @@ def validate(env):
             or (s.scope == "swos_any" and backend in ("swos", "swos_full"))
         if value is None:
             if s.required and runs:
-                errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}")
+                general = envfile.general_name(backend, s.name)
+                errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}" + (f" ({general} sets it too)" if general else ""))
             continue
         if not runs:
             warnings.append(f"{s.name}: ignored with DEVICE_BACKEND={backend}")
@@ -770,6 +779,8 @@ def validate(env):
         if value == "":
             if s.name == "SWOS_PW" and backend == "swos_full":   # SwOS ships without one, and reading must not need a change
                 warnings.append("SWOS_PW: empty; anybody who reaches the switch can change it, so set a password there")
+            elif s.required:
+                errors.append(f"{s.name}: required with DEVICE_BACKEND={backend}, and it is empty")
             elif not s.empty_ok:
                 errors.append(f"{s.name}: set but empty; remove it to use the default"
                               + (f" ({s.default})" if s.default else ""))
@@ -952,10 +963,25 @@ def check_state_dir(path):
     return None
 
 
+def load(env):
+    """Complete `env` from the settings file and the general names (envfile.py). (errors, warnings, a line for the log)"""
+    path = os.path.join(env.get("STATE_DIR") or BY_NAME["STATE_DIR"].default, envfile.NAME)
+    values, errors, warnings = envfile.read(path)
+    # A misspelt setting is passed on, for validate() to report with its hint.
+    more, notes, count = envfile.merge(env, values, lambda n: n in BY_NAME or n.startswith(PREFIXES))
+    errors = [f"{path}: {e}" for e in errors + more] or envfile.general(env, BY_NAME.__contains__)
+    return (errors, [f"{path}: {w}" for w in warnings + notes], f"{count} setting(s) from {path}" if values else None)
+
+
 def check_or_exit(env=None, out=sys.stderr):
-    """Validate the environment; print every problem and exit EX_CONFIG when there is one."""
+    """Load and validate the settings; print every problem and exit EX_CONFIG when there is one."""
     env = os.environ if env is None else env
-    errors, warnings = validate(env)
+    errors, warnings, note = load(env)
+    if note:
+        print(f"settings: {note}", file=out)
+    if not errors:   # what is missing because the file or a general name is wrong would only distract
+        errors, more = validate(env)
+        warnings += more
     if not errors:
         problem = check_state_dir(env.get("STATE_DIR", BY_NAME["STATE_DIR"].default))
         if problem:

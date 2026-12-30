@@ -112,8 +112,26 @@ to the settings file. Never put them in `compose.yaml`, the image or a build arg
 | `CONTROLLER_API_KEY` or `CONTROLLER_PASS` | the controller's API key or admin password (only with `CONTROLLER_URL`) |
 
 Anyone who can run `docker inspect` on the host sees a container's environment, so access to the Docker socket is
-access to these. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
+access to these. In [`switch.env` in the state folder](#settings-in-a-file) they are not in the environment `docker inspect` shows. The agent never logs them, and the settings check never prints a secret's value, not even a wrong
 one.
+
+## Settings in a file
+
+The agent reads `switch.env` in its state folder (`STATE_DIR`, so `/state/switch.env`) at every start. After an edit, restart the
+container; it does not have to be created again. The file is optional, and settings can stay on the container as before.
+
+- The format is that of `docker run --env-file`: `NAME=value` lines, and `#` in front of a comment. Quotes are part of the value, unlike in a
+  file named under Compose's `env_file:`.
+- A setting that is also on the container counts from there, unless it is blank there. The log names each one that differs.
+- `STATE_DIR` cannot be in the file. Names that are no setting of the agent are ignored, with a warning.
+- The container's user must be able to read it (uid 1000, or the one you run it as), and nobody else should: mode 0600.
+- A password in this file is not in `docker inspect`. The file is in the state folder, so a backup of that folder has it.
+
+**General names.** `SWITCH_TYPE`, `SWITCH_HOST`, `SWITCH_USER`, `SWITCH_PASSWORD` and `SWITCH_UPLINK` stand for the chosen switch's own settings, for a
+form that is the same for every switch. `SWITCH_TYPE=tplink` with `SWITCH_HOST` is `DEVICE_BACKEND=tplink` with `TPLINK_HOST`. A blank one counts
+as not set. `SWITCH_TYPE=file` says that `DEVICE_BACKEND` is in the file. One that differs from the switch's own setting is an error, and so is one the switch does not have (a Zyxel GS1200 has
+no user name). They work for `cisco`, `routeros`, `swos`, `swos_full`, `tplink`, `zyxel`, `netgear_nsdp`, `netgear_web`, `horaco`, `rtlplayground`,
+`junos`, `fastiron`, `edgeswitch`, `sg350` and `snmp`; the others log in another way and need their own settings.
 
 ## Settings
 
@@ -139,6 +157,11 @@ the two differ or when the code reads a variable that is not in it.
 | `INFORM_URL` | `http://controller:8080/inform` | all | The controller's inform URL, `http://<controller>:8080/inform`. |
 | `STATE_DIR` | `/state` | all | Where the agent keeps its key, the controller's config texts, its message log, the heartbeat and the switch's pinned identity. Mount a volume here; it must be writable by the container's user (uid 1000). |
 | `DEVICE_BACKEND` | `sim` | all | `sim` (a simulated switch with made-up traffic), `cisco` (a Catalyst, `docs/cisco.md`), `routeros` (a MikroTik, `docs/routeros.md`), `swos` (a MikroTik on SwOS Lite, `docs/swos.md`), `swos_full` (a MikroTik on full SwOS, `docs/swos_full.md`), `homeplug` (a read-only powerline pair, `docs/homeplug.md`), `tplink` (a TP-Link Easy Smart, `docs/tplink.md`), `zyxel` (a Zyxel GS1200, `docs/zyxel.md`), `netgear_web` (a Netgear GS308Ev4, `docs/netgear_web.md`), `horaco` (a Horaco or the same switch under another brand, `docs/horaco.md`), `rtlplayground` (an RTL8372 or RTL8373 switch on RTLPlayground, `docs/rtlplayground.md`), `junos` (a Juniper EX or QFX, `docs/junos.md`), `fastiron` (a Brocade or Ruckus ICX, `docs/fastiron.md`), `edgeswitch` (a Ubiquiti EdgeSwitch, `docs/edgeswitch.md`), `sg200` (an eight-port Cisco SG200, read-only, `docs/sg200.md`), `sg350` (a Cisco of the 350 and 550 series, `docs/sg350.md`), `linuxbridge` (a Linux bridge, read-only, `docs/linuxbridge.md`), `snmp` (TP-Link Omada, Netgear and others, read-only but for the GS348T and older Catalysts, `docs/snmp.md`), `netgear_nsdp` (a Netgear ProSAFE Plus over NSDP, `docs/netgear-nsdp.md`) or `mobilityexpress` (an access point of a Cisco Mobility Express, `docs/mobilityexpress.md`). |
+| `SWITCH_TYPE` | unset | most | Instead of `DEVICE_BACKEND`, with the four below: general names for the chosen switch's own settings ("Settings in a file", above). |
+| `SWITCH_HOST` | unset | most | For its `..._HOST`. |
+| `SWITCH_USER` | unset | most | For its `..._USER`. |
+| `SWITCH_PASSWORD` | unset | most | For its `..._PW`, or `SNMP_COMMUNITY`. |
+| `SWITCH_UPLINK` | unset | most | For its `..._UPLINK`. |
 | `DEVICE_MAC` | required | all | The device's identity. Use a Ubiquiti OUI (recent Protect releases refuse other prefixes and Network may follow) with the low three bytes derived from something stable, e.g. a hash of the switch's serial. A new MAC is a new device: the controller adopts it again. Two agents with one MAC are one device to the controller, so there is no default. |
 | `DEVICE_MODEL` | `US24PRO` | all | The UniFi model code it poses as (`docs/testing.md` has tested choices). It also picks the bootloader, board revision and manufacturer reported (`docs/protocol.md`, "Hardware identity"). |
 | `DEVICE_MODEL_DISPLAY` | `USW-Pro-24-PoE` | all | The model's display name. |

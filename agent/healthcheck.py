@@ -15,11 +15,16 @@ import os
 import sys
 import time
 
+import envfile
+
 
 def main():
-    path = os.path.join(os.environ.get("STATE_DIR", "/state"), "heartbeat")
+    state = os.environ.get("STATE_DIR", "/state")
+    path = os.path.join(state, "heartbeat")
+    # A process of its own, so the agent's settings file is read here too.
+    in_file = envfile.read(os.path.join(state, envfile.NAME))[0].get("HEARTBEAT_MAX_AGE")
     try:
-        max_age = int(os.environ.get("HEARTBEAT_MAX_AGE", "300"))
+        max_age = int(os.environ.get("HEARTBEAT_MAX_AGE") or in_file or "300")
     except ValueError:
         max_age = 300
     now = time.time()
