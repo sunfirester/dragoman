@@ -74,7 +74,7 @@ It was tested with UniFi Network 10.6 (self-hosted) and 11.2 (UDM Pro); some swi
 There are two versions. The **container** runs on any Docker host and manages a switch over the network. The **on-switch
 agent** runs on an OpenWrt switch itself.
 
-**On Unraid**, install the container from Community Applications: follow [the Unraid guide](docs/unraid.md), as it needs a settings file first.
+**On Unraid**, install the container from Community Applications: follow [the Unraid guide](docs/unraid.md), as some switches need a small settings file too.
 
 ### Container: every switch except OpenWrt
 
