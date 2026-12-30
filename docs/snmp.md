@@ -1,7 +1,7 @@
 # SNMP backend: TP-Link Omada, Netgear and others
 
-> **Read-only by default. Showing works on older Cisco Catalysts with classic IOS; on every other switch it is a starting point.** It shows a switch in the UniFi controller; it changes one only as an option, on two kinds of switch ("Why it does not write"). It has
-> shown two real Netgear GS348T (issue #109), a Cisco Catalyst 3560V2 (issue #139), a 2960-X (issue #146) and a TP-Link T1500G-8T (issue #195). **We have no report from another TP-Link or Netgear
+> **Read-only by default. Showing works on older Cisco Catalysts with classic IOS; on every other switch it is a starting point.** It shows a switch in the UniFi controller; it changes one only as an option, on three kinds of switch ("Why it does not write"). It has
+> shown two real Netgear GS348T (issue #109), an Aruba Instant On 1930 JL686A (`docs/aruba1930.md`), a Cisco Catalyst 3560V2 (issue #139), a 2960-X (issue #146) and a TP-Link T1500G-8T (issue #195). **We have no report from another TP-Link or Netgear
 > model yet**: it is built on the standard tables their documents list. Try it and report what you see; with a read-only community it cannot harm the
 > switch.
 
@@ -108,11 +108,10 @@ port 46 (issue #234). A neighbour that names its port in another form, none on t
 ## PoE
 
 `SNMP_POE=1` shows which ports have PoE, which of them power a device, and the switch's budget. UniFi then also offers PoE Off and
-Power Cycle, and cannot leave them out. **They do nothing**, though the controller accepts them, except on an older Catalyst that UniFi may change
-(`docs/catalyst-snmp.md`, "PoE"): that is why it is off by default.
+Power Cycle, and cannot leave them out. **They do nothing**, though the controller accepts them, except on an older Catalyst (`docs/catalyst-snmp.md`, "PoE") or an Aruba Instant On 1930 (`docs/aruba1930.md`) that UniFi may change: that is why it is off by default.
 
-The watts of each port come from Cisco's own table; the standard one does not have them, so other brands show 0 W. Ports are shown as
-802.3af, or as PoE+ when Cisco's table names more than 15.4 W for any port.
+The watts of each port come from Cisco's own table or (on an Aruba Instant On 1930) the re-rooted RADLAN table; the standard one does not have them, so other brands show 0 W. Ports are shown as
+802.3af, or as PoE+ when either table names more than 15.4 W for any port.
 
 The switch has to say which port a PoE reading belongs to: Cisco through ENTITY-MIB, others by numbering them as their interfaces or
 from 1 without a gap. Where it does not, the agent shows no PoE rather than guess. The log says how many it matched:
@@ -139,7 +138,7 @@ there is nothing to update. This worked on a Catalyst 3560V2 (issue #139).
 
 ## Why it does not write
 
-Two are an exception, as an option: a Netgear GS348T (`docs/gs348t.md`) and older Cisco Catalysts (`docs/catalyst-snmp.md`).
+Three are an exception, as an option: a Netgear GS348T (`docs/gs348t.md`), older Cisco Catalysts (`docs/catalyst-snmp.md`), and an HPE Aruba Instant On 1930 (`docs/aruba1930.md`).
 
 Q-BRIDGE-MIB defines writable VLAN tables, but whether a model accepts writes, in which order, and whether it keeps
 them differs, and neither brand's documents say. There is also nothing like Junos's `commit confirmed` to undo a change

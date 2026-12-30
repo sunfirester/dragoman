@@ -58,6 +58,8 @@ VLAN_BUDGET, VLAN_RETRY = 5, 600   # seconds: for the VLANs of one read, and bef
 PSE, MAIN_PSE = "1.3.6.1.2.1.105.1.1.1", "1.3.6.1.2.1.105.1.3.1.1"            # pethPsePortEntry, pethMainPseEntry
 CISCO_PSE, CISCO_MAIN = "1.3.6.1.4.1.9.9.402.1.2.1", "1.3.6.1.4.1.9.9.402.1.3.1"   # cpeExtPsePortEntry, cpeExtMainPseEntry
 CISCO_CPU, CISCO_MEM = "1.3.6.1.4.1.9.9.109.1.1.1.1", "1.3.6.1.4.1.9.9.48.1.1.1"   # cpmCPUTotalEntry, ciscoMemoryPoolEntry
+ARUBA1930_OID = "1.3.6.1.4.1.11.2.3.7.11.200"
+ARUBA_PSE = "1.3.6.1.4.1.11.2.108.1.1"     # re-rooted rlPethPsePortEntry: .5 drawn mW, .6 max mW
 POE_COLUMNS = {
     "admin": f"{PSE}.3", "detect": f"{PSE}.6", "class": f"{PSE}.10",
     "enable": f"{CISCO_PSE}.1", "max": f"{CISCO_PSE}.6", "drawn": f"{CISCO_PSE}.9", "entity": f"{CISCO_PSE}.11"}
@@ -182,47 +184,66 @@ def response(data, number):
 class Client:
     def __init__(self, host, port, community):
         self.address, self.community = (host, port), community
+        self._sock = None
         self.end, self.late = None, False      # when the read under way has to be over; whether a table was cut for that
 
-    def _ask(self, sock, oid):
+    def _socket(self):
+        if self._sock is None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect(self.address)   # answers from any other address are dropped by the kernel
+            self._sock = sock
+        return self._sock
+
+    def _reset_socket(self):
+        if self._sock is not None:
+            self._sock.close()
+            self._sock = None
+
+    def _ask(self, oid):
         number = random.randrange(1, 1 << 31)
         for _ in range(TRIES):
-            sock.send(request(self.community, number, [oid], BULK))
-            end = time.monotonic() + TIMEOUT
-            while (left := end - time.monotonic()) > 0:
-                sock.settimeout(left)
-                try:
-                    got = response(sock.recv(65535), number)
-                except TimeoutError:
-                    break
-                if got is not None:
-                    return got
+            sock = self._socket()
+            try:
+                sock.send(request(self.community, number, [oid], BULK))
+                end = time.monotonic() + TIMEOUT
+                while (left := end - time.monotonic()) > 0:
+                    sock.settimeout(left)
+                    try:
+                        got = response(sock.recv(65535), number)
+                    except TimeoutError:
+                        self._reset_socket()
+                        break
+                    if got is not None:
+                        return got
+            except ConnectionRefusedError:
+                self._reset_socket()
+                raise
+            except OSError:
+                self._reset_socket()
         raise ConnectionError("no SNMP answer (address, community, or the switch's SNMP access list)")
 
     def walk(self, column, cut=False):
         """{index: value} of one table column; {} when the switch does not have it. More than MAX_ROWS rows, or no end in
         time, are an error, or with `cut` the end of it: the rows read until then are returned."""
         out, at, end = {}, column, (self.end or time.monotonic() + READ_TIME) - (READ_TIME / 2 if cut else 0)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(self.address)   # answers from any other address are dropped by the kernel
-            while True:
-                if time.monotonic() > end:
-                    if cut:
-                        self.late = True
-                        return out
-                    raise TimeoutError(f"the switch's tables take longer than {READ_TIME} s")
-                got = self._ask(sock, at)
-                if not got:
-                    raise SnmpError(f"{column}: an answer with nothing in it")
-                for oid, v in got:
-                    if v is None or not oid.startswith(column + ".") or oid[len(column) + 1:] in out:
-                        return out
-                    out[oid[len(column) + 1:]] = v
-                    at = oid
-                if len(out) > MAX_ROWS:
-                    if cut:
-                        return out
-                    raise SnmpError(f"{column} has more than {MAX_ROWS} rows")
+        while True:
+            if time.monotonic() > end:
+                if cut:
+                    self.late = True
+                    return out
+                raise TimeoutError(f"the switch's tables take longer than {READ_TIME} s")
+            got = self._ask(at)
+            if not got:
+                raise SnmpError(f"{column}: an answer with nothing in it")
+            for oid, v in got:
+                if v is None or not oid.startswith(column + ".") or oid[len(column) + 1:] in out:
+                    return out
+                out[oid[len(column) + 1:]] = v
+                at = oid
+            if len(out) > MAX_ROWS:
+                if cut:
+                    return out
+                raise SnmpError(f"{column} has more than {MAX_ROWS} rows")
 
 
 def in_time(read):
@@ -487,6 +508,11 @@ class SnmpBackend(PolledBackend):
     def _read_poe(self, base):
         cisco = self._is_cisco()
         tables = {k: self._extra(oid) if cisco or not oid.startswith(CISCO) else {} for k, oid in POE_COLUMNS.items()}
+        if not tables["drawn"]:
+            sys_oid = self._extra("1.3.6.1.2.1.1.2").get("0")
+            if isinstance(sys_oid, bytes) and sys_oid and text_oid(sys_oid) == ARUBA1930_OID:
+                tables["drawn"] = self._extra(f"{ARUBA_PSE}.5")
+                tables["max"] = self._extra(f"{ARUBA_PSE}.6")
         keys = {**tables["admin"], **tables["enable"]}
         entities = {}
         if any(tables["entity"].values()):

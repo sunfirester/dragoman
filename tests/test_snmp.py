@@ -634,6 +634,23 @@ class SnmpTest(unittest.TestCase):
             with mock.patch.object(b.client, "walk", side_effect=ConnectionRefusedError()):
                 self.assertRaises(ConnectionRefusedError, b._extra, snmp.PARTNER)
 
+    def test_connection_refused_resets_socket_and_is_reraised(self):
+        """_extra() distinguishes ConnectionRefusedError from a silent drop, so _ask() must not wrap it."""
+        for where in ("send", "recv"):
+            with self.subTest(where=where):
+                b = self.backend(mib())
+                sock = mock.Mock()
+                if where == "send":
+                    sock.send.side_effect = ConnectionRefusedError()
+                else:
+                    sock.recv.side_effect = ConnectionRefusedError()
+                b.client._sock = sock
+                with self.assertRaises(ConnectionRefusedError):
+                    b.client._ask(snmp.UPTIME)
+                sock.close.assert_called_once()
+                self.assertIsNone(b.client._sock)
+                self.assertEqual(sock.send.call_count, 1)
+
     def test_an_empty_answer_ends_the_walk(self):
         b = self.backend(mib())
         with mock.patch.object(b.client, "_ask", return_value=[]), self.assertRaises(snmp.SnmpError):

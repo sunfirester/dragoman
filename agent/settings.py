@@ -23,7 +23,7 @@ import portcfg
 
 EX_CONFIG = 78   # sysexits.h: configuration error
 # A variable with one of these prefixes that is not in SPEC is a typo or a leftover, never ignored silently.
-PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
+PREFIXES = ("DEVICE_", "SWITCH_", "PLC_", "CISCO_", "ROUTEROS_", "SWOS_", "TPLINK_", "ZYXEL_", "HORACO_", "RTLP_", "JUNOS_", "FASTIRON_", "EDGESWITCH_", "SG200_", "SG350_", "SNMP_", "GS348T_", "CATALYST_", "ARUBA1930_", "EPC_", "NETGEAR_", "MOBILITYEXPRESS_", "LINUXBRIDGE_", "CONTROLLER_", "HEARTBEAT_")
 
 
 class Setting(NamedTuple):
@@ -699,7 +699,7 @@ SPEC = [
             "UniFi port number of the uplink (unset or `0`: the port the agent takes it to be).", empty_ok=True),
     Setting("SNMP_POE", "0", "snmp", flag,
             "`1` shows PoE. UniFi then also offers PoE Off and Power Cycle, which work only on a Catalyst with `CATALYST_APPLY=1` "
-            "(`docs/snmp.md`, \"PoE\")."),
+            "or an Aruba Instant On 1930 with `ARUBA1930_APPLY=1` (`docs/snmp.md`, \"PoE\")."),
     # Changing a Netgear GS348T, on top of the SNMP backend
     Setting("GS348T_CONTROL", "0", "snmp", choice("0", "1"),
             "`1` lets the controller change a Netgear GS348T: VLANs, port on or off, port names (`docs/gs348t.md`)."),
@@ -729,6 +729,23 @@ SPEC = [
             "Ports that must never change, e.g. `3,5-7`: a config that would change one is refused.", empty_ok=True),
     Setting("CATALYST_MAX_PORTS", "8", "snmp", integer(1, 52),
             "Refuse a config that changes the untagged VLAN, the kind (access or trunk) or the state of more ports than this at once."),
+    # Changing an HPE Aruba Instant On 1930, on top of the SNMP backend
+    Setting("ARUBA1930_CONTROL", "0", "snmp", choice("0", "1"),
+            "`1` lets the controller change an HPE Aruba Instant On 1930: VLANs, port on or off, port names, PoE (`docs/aruba1930.md`)."),
+    Setting("ARUBA1930_APPLY", "0", "snmp", choice("0", "1"),
+            "`0` only logs what would change; `1` changes the switch. Needs `ARUBA1930_CONTROL=1`."),
+    Setting("ARUBA1930_WRITE_COMMUNITY", None, "snmp", None,
+            "Its read-write SNMPv2c community. Required with `ARUBA1930_APPLY=1`; keep it in an env file.", secret=True),
+    Setting("ARUBA1930_SAVE", "0", "snmp", choice("0", "1"),
+            "`1` saves the switch's config after a change, everything it runs included. `0`: a restart of the switch brings back what "
+            "was saved before."),
+    Setting("ARUBA1930_PROTECT", "", "snmp", portcfg.port_numbers,
+            "Ports that must never change, e.g. `1,3,5,52`: a config that would change one is refused.", empty_ok=True),
+    Setting("ARUBA1930_MAX_PORTS", "8", "snmp", integer(1, 52),
+            "Refuse a config that changes the untagged VLAN, the state or the PoE of more ports than this at once."),
+    Setting("ARUBA1930_MGMT_VLAN", "", "snmp", mgmt_vlan,
+            "How the agent reaches the switch over the uplink: `untagged`, or the number of the tagged VLAN. Unset: not known, "
+            "so no tagged VLAN may leave the uplink. A wrong value can cut the switch off.", empty_ok=True),
     # Cisco Mobility Express backend (one access point, read-only)
     Setting("MOBILITYEXPRESS_HOST", None, "mobilityexpress", host,
             "The Mobility Express's own address (its web page's), not the access point's.", required=True),
@@ -926,7 +943,7 @@ def validate(env):
             errors.append(f"DEVICE_FEATURES_OFF: this backend cannot withhold {', '.join(off)}; it can withhold "
                           f"{', '.join(sorted(can)) or 'nothing'}")
     if backend == "snmp":
-        for name in ("GS348T", "CATALYST"):
+        for name in ("GS348T", "CATALYST", "ARUBA1930"):
             if env.get(f"{name}_APPLY") == "1":
                 if env.get(f"{name}_CONTROL") != "1":
                     errors.append(f"{name}_APPLY=1: not possible without {name}_CONTROL=1")
@@ -934,8 +951,8 @@ def validate(env):
                     errors.append(f"{name}_WRITE_COMMUNITY: required with {name}_APPLY=1")
             if env.get(f"{name}_CONTROL") == "1" and not int(env.get("SNMP_UPLINK") or 0):
                 errors.append(f"SNMP_UPLINK: required with {name}_CONTROL=1 (the port that is never cut off)")
-        if env.get("GS348T_CONTROL") == env.get("CATALYST_CONTROL") == "1":
-            errors.append("GS348T_CONTROL and CATALYST_CONTROL: set only one")
+        if sum(env.get(f"{name}_CONTROL") == "1" for name in ("GS348T", "CATALYST", "ARUBA1930")) > 1:
+            errors.append("GS348T_CONTROL, CATALYST_CONTROL and ARUBA1930_CONTROL: set only one")
     if backend == "mobilityexpress":
         import identity
         model = env.get("DEVICE_MODEL", BY_NAME["DEVICE_MODEL"].default)
