@@ -65,6 +65,12 @@ IGMP_ENABLE = "1.3.6.1.4.1.11.2.55.2.2"           # rlIgmpSnoopEnable (1 = true,
 IGMP_QUERIER_GLOBAL = "1.3.6.1.4.1.11.2.55.2.13"  # rlIgmpSnoopQuerierEnable (1 = true, 2 = false)
 IGMP_QUERIER_VLAN = "1.3.6.1.4.1.11.2.55.2.12.1.2"  # rlIgmpSnoopQuerierAdminEnable.<vlan> (4094 rows -> use GET)
 IGMP_VLAN_ENABLE = "1.3.6.1.4.1.11.2.55.5.5.1.3.1"  # rlIgmpMldSnoopVlanEnable.ipv4.<vlan> (4094 rows -> use GET)
+# LACP / TRK1..16 (ifIndex 1000..1015). Opt-in via ARUBA1930_LACP=1 (untested on a real bond yet).
+IF_STACK = "1.3.6.1.2.1.31.1.2.1.3"               # ifStackStatus.<higher>.<lower> (4 = createAndGo, 6 = destroy)
+ACTOR_KEY = "1.2.840.10006.300.43.1.2.1.1.4"      # dot3adAggPortActorAdminKey.<ifIndex>
+ACTOR_STATE = "1.2.840.10006.300.43.1.2.1.1.20"   # dot3adAggPortActorAdminState.<ifIndex>
+LACP_ACTIVE, LACP_PASSIVE = b"\xa2", b"\x22"      # Aggregation | Defaulted, with/without LACP_Activity
+TRK_BASE, MAX_LAGS, MAX_LAG_PORTS = 999, 16, 8
 CONFIRM = 20                                      # seconds to wait for a change to read back
 SAVE_TIMEOUT = 60                                 # seconds: synchronous flash save (~3.3 s on JL686A)
 SAVE_EVERY = 300                                  # seconds between retries of a failed save
@@ -93,7 +99,7 @@ DYNAMIC_OFFERS = frozenset({"overheating", "loop-protection", "igmp-snooping", "
 class Raw:
     """What the switch runs, as read: {VLAN: (egress, untagged)}, PVIDs, admin states, names, LAG members, PoE admin."""
 
-    def __init__(self, walk, ports, base, pse=None, get=None, copper=None):
+    def __init__(self, walk, ports, base, pse=None, get=None, copper=None, read_lacp=False):
         egress, plain = walk(EGRESS), walk(UNTAGGED)
         sizes = {len(v) for v in (*egress.values(), *plain.values())}
         if len(sizes) != 1 or set(egress) != set(plain):
@@ -113,7 +119,18 @@ class Raw:
             raise SnmpError(f"port {exc} is missing from a table") from None
         self.alias = {n: alias.get(i) or b"" for n, i in self.index.items()}
         # Non-LAG ports on Instant On 1930 report their own ifIndex, not 0.
+        self.read_lacp = read_lacp
+        self.lag_of = {
+            n: int(lag[i]) - TRK_BASE if lag.get(i, 0) not in (0, int(i)) and TRK_BASE < int(lag.get(i, 0)) <= TRK_BASE + MAX_LAGS
+            else None for n, i in self.index.items()
+        }
         self.lag = sorted(n for n, i in self.index.items() if lag.get(i, 0) not in (0, int(i)))
+        self.trk_bridge = ({
+            gid: port_of[str(TRK_BASE + gid)] for gid in range(1, MAX_LAGS + 1)
+            if str(TRK_BASE + gid) in port_of and 1 <= port_of[str(TRK_BASE + gid)] <= self.size * 8
+        } if read_lacp else {})
+        self.trk_pvid = ({gid: pvid[str(bp)] for gid, bp in self.trk_bridge.items() if str(bp) in pvid}
+                         if read_lacp else {})
         self.pse = dict(pse or {})
         power = walk(POWER) if self.pse else {}
         self.poe = {n: power[k] for n, k in self.pse.items() if k in power}
@@ -142,18 +159,59 @@ class Raw:
                 self.snoop = frozenset((v, False) for v in vids if got.get(f"{IGMP_VLAN_ENABLE}.{v}") == 1)
 
     def same(self, other):
-        return all(getattr(self, k) == getattr(other, k)
-                   for k in ("vlans", "pvid", "on", "alias", "poe", "lbd", "speed", "igmp", "snoop"))
+        keys = ("vlans", "pvid", "on", "alias", "poe", "lbd", "speed", "igmp", "snoop")
+        if self.read_lacp or other.read_lacp:
+            keys += ("lag_of", "trk_pvid")
+        return all(getattr(self, k) == getattr(other, k) for k in keys)
+
+
+def trk_vlans(raw, gid):
+    """(native, tagged) VLANs carried by TRK<gid>'s bridge port in `raw.vlans` / `raw.trk_pvid`."""
+    bp = raw.trk_bridge[gid]
+    b = bit(raw.size, bp)
+    member = {v for v, (e, _) in raw.vlans.items() if e & b}
+    plain = {v for v, (e, u) in raw.vlans.items() if e & b and u & b}
+    pvid = raw.trk_pvid.get(gid)
+    native = pvid if pvid in plain else (next(iter(plain)) if len(plain) == 1 else None)
+    return native, frozenset(member - ({native} if native is not None else set()))
+
+
+def managed_lags(want, raw):
+    """{gid: [member ports]} for TRKs owned by this config: active LAGs in `want` plus LAGs holding our ports."""
+    if not raw.read_lacp:
+        return {}
+    groups = {}
+    for n, p in want.ports.items():
+        if p.lag is not None:
+            groups.setdefault(p.lag, []).append(n)
+    return {gid: groups.get(gid, []) for gid in (set(groups) | {g for g in raw.lag_of.values() if g is not None})
+            if gid in raw.trk_bridge}
+
+
+def _managed_bits(raw, trks=()):
+    return sum(bit(raw.size, p) for p in raw.bridge.values()) + sum(bit(raw.size, raw.trk_bridge[g]) for g in trks)
 
 
 def target(want, raw):
-    """{VLAN: (egress, untagged)} for `want`. Bits that are not one of our ports (TRK1..16, CPU) stay untouched."""
-    ours = sum(bit(raw.size, p) for p in raw.bridge.values())
+    """{VLAN: (egress, untagged)} for `want`. Bonded ports place VLANs on their TRK<gid> bridge port; unmanaged TRKs stay untouched."""
+    lags = managed_lags(want, raw)
+    ours = _managed_bits(raw, lags)
     out = {v: [e & ~ours, u & ~ours] for v, (e, u) in raw.vlans.items()}
     for v in want.vlans:
         out.setdefault(v, [0, 0])
     for n, p in want.ports.items():
+        if p.lag is not None:
+            continue
         b = bit(raw.size, raw.bridge[n])
+        for v in p.tagged | ({p.native} if p.native is not None else set()):
+            out[v][0] |= b
+        if p.native is not None:
+            out[p.native][1] |= b
+    for gid, members in lags.items():
+        if not members:
+            continue
+        p = want.ports[members[0]]
+        b = bit(raw.size, raw.trk_bridge[gid])
         for v in p.tagged | ({p.native} if p.native is not None else set()):
             out[v][0] |= b
         if p.native is not None:
@@ -164,15 +222,15 @@ def target(want, raw):
     return {v: tuple(x) for v, x in out.items()}
 
 
-def moves(raw, old, new, old_pvid, new_pvid):
+def moves(raw, old, new, old_pvid, new_pvid, old_trk_pvid=None, new_trk_pvid=None, trks=()):
     """Exact Instant On 1930 VLAN transition order:
       1. Create new VLANs with Name, Egress, Forbidden, Untagged and RowStatus=4 in one SET PDU.
       2. Widen Egress so every port is in its new VLANs before leaving old ones.
       3. Clear departing Untagged bits (the switch forbids a port untagged in two VLANs at once, errorStatus=8).
       4. Set incoming Untagged bits.
-      5. Move PVID (Gauge32) for ports whose untagged VLAN changed.
+      5. Move PVID (Gauge32) for ports and managed TRKs whose untagged VLAN changed.
       6. Narrow Egress for ports leaving old VLANs."""
-    ours = sum(bit(raw.size, p) for p in raw.bridge.values())
+    ours = _managed_bits(raw, trks)
     zero = (0).to_bytes(raw.size)
     ops, now = [], {v: [e, u] for v, (e, u) in old.items()}
     for v in sorted(set(new) - set(old)):
@@ -202,10 +260,15 @@ def moves(raw, old, new, old_pvid, new_pvid):
         if added != now[v][1]:
             ops.append((f"VLAN {v}: set untagged", [(f"{UNTAGGED}.{v}", octets(added.to_bytes(raw.size)))]))
             now[v][1] = added
-    # 5. Move PVID
+    # 5. Move PVID (physical ports, then managed TRKs)
     for n in sorted(new_pvid):
         if new_pvid[n] is not None and new_pvid[n] != old_pvid[n]:
             ops.append((f"port {n}: untagged VLAN {new_pvid[n]}", [(f"{PVID}.{raw.bridge[n]}", gauge(new_pvid[n]))]))
+    old_trk_pvid, new_trk_pvid = old_trk_pvid or {}, new_trk_pvid or {}
+    for gid in sorted(new_trk_pvid):
+        if new_trk_pvid[gid] is not None and new_trk_pvid[gid] != old_trk_pvid.get(gid):
+            ops.append((f"TRK{gid}: untagged VLAN {new_trk_pvid[gid]}",
+                        [(f"{PVID}.{raw.trk_bridge[gid]}", gauge(new_trk_pvid[gid]))]))
     # 6. Narrow Egress
     for v, (e, u) in sorted(new.items()):
         if (now[v][0], now[v][1]) != (e, u):
@@ -253,6 +316,24 @@ def speed_ops(raw, n, want):
     ]
 
 
+def lag_ops(raw, n, old_lag, new_lag):
+    """Attach/detach port `n` on TRK1..16 (ifIndex 1000..1015). Opt-in via ARUBA1930_LACP=1."""
+    i, ops = raw.index[n], []
+    if old_lag is not None:
+        ops += [
+            (f"port {n}: leave TRK{old_lag}", [(f"{IF_STACK}.{TRK_BASE + old_lag}.{i}", integer(6))]),
+            (f"port {n}: LACP key clear", [(f"{ACTOR_KEY}.{i}", integer(0)),
+                                           (f"{ACTOR_STATE}.{i}", octets(LACP_PASSIVE))]),
+        ]
+    if new_lag is not None:
+        ops += [
+            (f"port {n}: join TRK{new_lag}", [(f"{IF_STACK}.{TRK_BASE + new_lag}.{i}", integer(4))]),
+            (f"port {n}: LACP key {new_lag}", [(f"{ACTOR_KEY}.{i}", integer(new_lag)),
+                                               (f"{ACTOR_STATE}.{i}", octets(LACP_ACTIVE))]),
+        ]
+    return ops
+
+
 def igmp_ops(old_igmp, old_snoop, want_igmp, want_snoop, vlans):
     """Sync global and per-VLAN IGMP snooping toggles (querier settings stay under switch control)."""
     ops = []
@@ -268,7 +349,15 @@ def igmp_ops(old_igmp, old_snoop, want_igmp, want_snoop, vlans):
 
 
 def operations(want, raw):
-    ops = moves(raw, raw.vlans, target(want, raw), raw.pvid, {n: p.native for n, p in want.ports.items()})
+    ops = []
+    if raw.read_lacp:
+        for n, p in want.ports.items():
+            if p.lag != raw.lag_of[n]:
+                ops += lag_ops(raw, n, raw.lag_of[n], p.lag)
+    lags = managed_lags(want, raw)
+    new_pvid = {n: p.native for n, p in want.ports.items() if p.lag is None}
+    new_trk_pvid = {gid: want.ports[members[0]].native for gid, members in lags.items() if members}
+    ops += moves(raw, raw.vlans, target(want, raw), raw.pvid, new_pvid, raw.trk_pvid, new_trk_pvid, lags)
     for n, p in want.ports.items():
         if portcfg.clean_name(snmp.label(raw.alias[n])) != p.name:
             ops.append(name_op(raw, n, (p.name or "").encode()))
@@ -288,7 +377,15 @@ def operations(want, raw):
 def restore(now, raw):
     """From what the switch runs `now` back to `raw`. VLANs made since then are deleted last."""
     made = sorted(set(now.vlans) - set(raw.vlans))
-    ops = moves(raw, now.vlans, {**raw.vlans, **{v: (0, 0) for v in made}}, now.pvid, raw.pvid)
+    ops = []
+    trks = set()
+    if raw.read_lacp:
+        for n in raw.lag_of:
+            if raw.lag_of[n] != now.lag_of[n]:
+                ops += lag_ops(raw, n, now.lag_of[n], raw.lag_of[n])
+        trks = {g for g in (*now.lag_of.values(), *raw.lag_of.values()) if g is not None and g in raw.trk_bridge}
+    ops += moves(raw, now.vlans, {**raw.vlans, **{v: (0, 0) for v in made}}, now.pvid, raw.pvid,
+                 now.trk_pvid, raw.trk_pvid, trks)
     ops += [name_op(raw, n, raw.alias[n]) for n in raw.alias if raw.alias[n] != now.alias[n]]
     ops += [state_op(raw, n, raw.on[n]) for n in raw.on if raw.on[n] != now.on[n]]
     ops += [poe_op(raw, n, raw.poe[n]) for n in raw.poe if n in now.poe and raw.poe[n] != now.poe[n]]
@@ -331,9 +428,28 @@ def refusals(want, live, raw, uplink, up, protect, most, mgmt=""):
     out += portcfg.powerless(want, live, uplink)
     out += portcfg.protected(want, live, protect, "ARUBA1930_PROTECT")
     changed = {n: (p, live.ports[n]) for n, p in want.ports.items() if p != live.ports[n]}
-    lag_hit = sorted(set(changed) & set(raw.lag))
-    if lag_hit:
-        out.append(f"ports {lag_hit} are in a link aggregation, which this does not support")
+    if raw.read_lacp:
+        # Never add the uplink to a LAG, pull an uplink out of an existing TRK, or move it between TRKs.
+        if raw.lag_of[uplink] != w.lag:
+            if raw.lag_of[uplink] is not None:
+                out.append(f"port {uplink} is the uplink in TRK{raw.lag_of[uplink]} and its link aggregation would change")
+            else:
+                out.append(f"port {uplink} is the uplink and cannot join link aggregation {w.lag}")
+        groups = {}
+        for n, p in want.ports.items():
+            if p.lag is not None:
+                groups.setdefault(p.lag, []).append(n)
+        for gid, members in sorted(groups.items()):
+            if not 1 <= gid <= MAX_LAGS:
+                out.append(f"link aggregation {gid} is outside 1..{MAX_LAGS}")
+            elif gid not in raw.trk_bridge:
+                out.append(f"link aggregation TRK{gid} is missing from the bridge port table")
+            if len(members) > MAX_LAG_PORTS:
+                out.append(f"link aggregation {gid} has {len(members)} ports; the switch supports at most {MAX_LAG_PORTS}")
+    else:
+        lag_hit = sorted(set(changed) & set(raw.lag))
+        if lag_hit:
+            out.append(f"ports {lag_hit} are in a link aggregation, which this does not support")
     odd_hit = sorted(n for n in changed if live.ports[n].odd)
     if odd_hit:
         out.append(f"ports {odd_hit} have a VLAN setup UniFi cannot express: change them on the switch first")
@@ -496,7 +612,10 @@ class Aruba1930Backend(GS348TBackend):
         if self.mgmt not in ("", "untagged") and not 1 <= int(self.mgmt) <= 4094:
             raise ValueError("ARUBA1930_MGMT_VLAN must be untagged or a VLAN number, 1-4094")
         self.saving = os.environ.get("ARUBA1930_SAVE", "0") == "1"
+        self.lacp_enabled = os.environ.get("ARUBA1930_LACP", "0") == "1"
         self.limits["max_vlan_count"] = 256
+        if self.lacp_enabled:
+            self.limits["max_aggregate_sessions"] = MAX_LAGS
         community = os.environ.get("ARUBA1930_WRITE_COMMUNITY", "")
         if self.apply_enabled and (not community or community == "CHANGE_ME"):
             raise ValueError("ARUBA1930_APPLY=1 needs ARUBA1930_WRITE_COMMUNITY")
@@ -525,7 +644,8 @@ class Aruba1930Backend(GS348TBackend):
                 | ({"overheating"} if self._has_temp else set())
                 | ({"loop-protection"} if self._has_lbd else set())
                 | ({"igmp-snooping"} if self._has_igmp else set())
-                | ({"port-speed"} if self._has_speed else set()))
+                | ({"port-speed"} if self._has_speed else set())
+                | ({"lacp"} if self.lacp_enabled else set()))
 
     def _copper_ports(self):
         return {n for n, i in enumerate(self.ports, 1) if not is_sfp(self._ifs, i)}
@@ -599,23 +719,26 @@ class Aruba1930Backend(GS348TBackend):
         if self.poe:
             self._read_poe(base)
         self._raw = Raw(self.client.walk, self.ports, base, self._poe_keys if self.poe else None,
-                        get=lambda oids: get_oids(self.client, oids), copper=self._copper_ports())
+                        get=lambda oids: get_oids(self.client, oids), copper=self._copper_ports(),
+                        read_lacp=self.lacp_enabled)
         self._has_lbd = bool(self._raw.lbd)
         self._has_igmp = self._raw.igmp is not None
         self._has_speed = bool(self._raw.speed)
         self._hold_if_new(probed=True)
-        live = live._replace(
-            igmp=self._raw.igmp,
-            snoop=self._raw.snoop,
-            ports={
-                n: p._replace(
-                    poe=self._raw.poe[n] == POE_ON if n in self._raw.poe else p.poe,
-                    loop=self._raw.lbd.get(n, p.loop),
-                    speed=self._raw.speed.get(n, p.speed),
-                )
-                for n, p in live.ports.items()
-            },
-        )
+        ports = {}
+        for n, p in live.ports.items():
+            lag = self._raw.lag_of[n] if self.lacp_enabled else p.lag
+            if self.lacp_enabled and lag is not None and lag in self._raw.trk_bridge:
+                native, tagged = trk_vlans(self._raw, lag)
+                p = p._replace(native=native, tagged=tagged, lag=lag)
+            else:
+                p = p._replace(lag=lag)
+            ports[n] = p._replace(
+                poe=self._raw.poe[n] == POE_ON if n in self._raw.poe else p.poe,
+                loop=self._raw.lbd.get(n, p.loop),
+                speed=self._raw.speed.get(n, p.speed),
+            )
+        live = live._replace(igmp=self._raw.igmp, snoop=self._raw.snoop, ports=ports)
         self._live = live
         return live
 
@@ -638,6 +761,13 @@ class Aruba1930Backend(GS348TBackend):
                 igmp_want, snoop_want = bool(snooping), frozenset(snooping)
             else:
                 igmp_want, snoop_want = live.igmp, live.snoop
+        lag_groups = {}
+        if self.lacp_enabled:
+            for n in want.ports:
+                if asked.get(f"switch.port.{n}.opmode") == "aggregate":
+                    gid = portcfg.ascii_int(asked.get(f"switch.port.{n}.lag"), 1, 1000)
+                    if gid:
+                        lag_groups.setdefault(gid, []).append(n)
         ports = {}
         for n, p in want.ports.items():
             have = live.ports[n]
@@ -653,10 +783,16 @@ class Aruba1930Backend(GS348TBackend):
                         notes[:] = [note for note in notes if f"port {n}: forced speed" not in note]
                 else:
                     speed_want = None
+            lag_want = have.lag
+            if self.lacp_enabled:
+                gid = portcfg.ascii_int(asked.get(f"switch.port.{n}.lag"), 1, 1000) if asked.get(f"switch.port.{n}.opmode") == "aggregate" else None
+                lag_want = gid if gid and len(lag_groups.get(gid, ())) > 1 else None
             ports[n] = p._replace(name=(p.name or "")[:NAME_MAX].rstrip() or None, poe=poe_want, loop=loop_want,
-                                  speed=speed_want)
+                                  speed=speed_want, lag=lag_want)
         if self._has_lbd:
             notes[:] = [note for note in notes if "loop protection" not in note]
+        if self.lacp_enabled:
+            notes[:] = [note for note in notes if "link aggregation" not in note]
         self._want = want._replace(ports=ports, igmp=igmp_want, snoop=snoop_want)
         return self._want
 

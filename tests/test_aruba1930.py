@@ -46,6 +46,8 @@ def make_cfg(vlans=(1, 10, 20, 70), ports=None, igmp=(1, 10, 20, 70), querier=(1
             mbps, full = ov["speed"]
             lines += [f"switch.port.{n}.autoneg=disabled", f"switch.port.{n}.speed={mbps}",
                       f"switch.port.{n}.duplex={'full' if full else 'disabled'}"]
+        if "lag" in ov:
+            lines += [f"switch.port.{n}.opmode=aggregate", f"switch.port.{n}.lag={ov['lag']}"]
     return "\n".join(lines)
 
 
@@ -474,6 +476,68 @@ class Aruba1930Test(unittest.TestCase):
                 a.get_oids(b.client, [f"{a.IGMP_ENABLE}.0"])
         finally:
             b.client.end = None
+
+    def test_lacp_opt_in_trk_vlans_and_uplink_guard(self):
+        # Default ARUBA1930_LACP=0 must not advertise lacp
+        b_off = self.make(ARUBA1930_PROTECT="1,52")
+        self.assertNotIn("lacp", b_off.offers)
+        self.assertFalse(b_off.capabilities()["switch_caps"]["feature_caps"] & 8192)
+
+        # Opt-in ARUBA1930_LACP=1 (simulated only)
+        b = self.make(ARUBA1930_PROTECT="1,52", ARUBA1930_LACP="1")
+        self.assertIn("lacp", b.offers)
+        caps = b.capabilities()
+        self.assertTrue(caps["switch_caps"]["feature_caps"] & 8192)   # SW_LACP
+        self.assertEqual(caps["switch_caps"]["max_aggregate_sessions"], 16)
+
+        # Bond ports 2 & 4 into TRK1 with native=10, tagged={20}: VLANs & PVID must go on TRK1 (1000), not members.
+        self.assertIs(b.apply(make_cfg(ports={2: {"lag": 1, "native": 10, "tagged": {20}},
+                                              4: {"lag": 1, "native": 10, "tagged": {20}}})), True)
+        self.assertEqual(self.sw.mib[f"{snmp.LAG_OF}.2"], 1000)
+        self.assertEqual(self.sw.mib[f"{snmp.LAG_OF}.4"], 1000)
+        self.assertEqual(self.sw.mib[f"{a.ACTOR_KEY}.2"], 1)
+        self.assertEqual(self.sw.mib[f"{a.ACTOR_STATE}.2"], a.LACP_ACTIVE)
+        self.assertEqual(self.sw.mib[f"{a.PVID}.1000"], 10)
+        self.assertIn(1000, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.10"]))
+        self.assertIn(1000, snmp.ports_in(self.sw.mib[f"{a.UNTAGGED}.10"]))
+        self.assertIn(1000, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.20"]))
+        self.assertNotIn(1000, snmp.ports_in(self.sw.mib[f"{a.UNTAGGED}.20"]))
+        # Member ports must NOT carry VLAN 10/20 directly on their physical bits.
+        for member in (2, 4):
+            self.assertNotIn(member, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.10"]))
+            self.assertNotIn(member, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.20"]))
+        # Unmanaged TRK2 (1001) stays untouched in VLAN 1.
+        self.assertIn(1001, snmp.ports_in(self.sw.mib[f"{a.UNTAGGED}.1"]))
+        # Read-back attributes TRK1's VLANs to its member ports.
+        live = b.read_config()
+        self.assertEqual((live.ports[2].lag, live.ports[2].native, live.ports[2].tagged), (1, 10, frozenset({20})))
+
+        # Refuse adding uplink 52 or bonding protected port 1.
+        self.sw.sets.clear()
+        self.assertIs(b.apply(make_cfg(ports={2: {"lag": 2}, 52: {"lag": 2}})), False)
+        self.assertIs(b.apply(make_cfg(ports={2: {"lag": 2}, 1: {"lag": 2}})), False)
+        self.assertEqual(self.sw.sets, [])
+
+        # Unbond cleanly: detaches members, clears TRK1 VLANs, and restores VLAN 1 on ports 2 & 4.
+        self.assertIs(b.apply(make_cfg()), True)
+        self.assertEqual((self.sw.mib[f"{snmp.LAG_OF}.2"], self.sw.mib[f"{snmp.LAG_OF}.4"]), (2, 4))
+        self.assertEqual((self.sw.mib[f"{a.ACTOR_KEY}.2"], self.sw.mib[f"{a.ACTOR_STATE}.2"]), (0, a.LACP_PASSIVE))
+        self.assertNotIn(1000, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.10"]))
+        self.assertNotIn(1000, snmp.ports_in(self.sw.mib[f"{a.EGRESS}.20"]))
+        self.assertIn(2, snmp.ports_in(self.sw.mib[f"{a.UNTAGGED}.1"]))
+        self.assertIn(4, snmp.ports_in(self.sw.mib[f"{a.UNTAGGED}.1"]))
+
+        # An uplink already in TRK1 must NOT be removed from it or moved to TRK2.
+        data = sim.mib()
+        data[f"{snmp.LAG_OF}.52"] = 1000
+        data[f"{a.EGRESS}.10"] = sim.bitmap(1000)
+        data[f"{a.EGRESS}.20"] = sim.bitmap(25, 1000)
+        data[f"{a.EGRESS}.70"] = sim.bitmap(25, 35, 1000)
+        b_up = self.make(data, ARUBA1930_PROTECT="1", ARUBA1930_LACP="1")
+        self.sw.sets.clear()
+        self.assertIs(b_up.apply(make_cfg()), False)                                       # tries to leave TRK1
+        self.assertIs(b_up.apply(make_cfg(ports={50: {"lag": 2}, 52: {"lag": 2}})), False) # tries to move to TRK2
+        self.assertEqual(self.sw.sets, [])
 
     def test_settings_validation(self):
         base = {"DEVICE_MAC": "74:83:c2:00:00:31", "DEVICE_BACKEND": "snmp", "SNMP_HOST": "192.0.2.10",

@@ -441,6 +441,7 @@ the two differ or when the code reads a variable that is not in it.
 | `ARUBA1930_PROTECT` | unset | snmp | Ports that must never change, e.g. `1,3,5,52`: a config that would change one is refused. |
 | `ARUBA1930_MAX_PORTS` | `8` | snmp | Refuse a config that changes the untagged VLAN, the state or the PoE of more ports than this at once. |
 | `ARUBA1930_MGMT_VLAN` | unset | snmp | How the agent reaches the switch over the uplink: `untagged`, or the number of the tagged VLAN. Unset: not known, so no tagged VLAN may leave the uplink. A wrong value can cut the switch off. |
+| `ARUBA1930_LACP` | `0` | snmp | `1` enables experimental LACP link aggregation via `ifStackStatus` and `dot3adAggPort` (simulated only; not tested against a bonded peer on hardware). `0` leaves existing LAG member ports read-only. |
 | `MOBILITYEXPRESS_HOST` | required | mobilityexpress | The Mobility Express's own address (its web page's), not the access point's. |
 | `MOBILITYEXPRESS_PORT` | `22` | mobilityexpress | Its SSH port. |
 | `MOBILITYEXPRESS_USER` | required | mobilityexpress | Its login (`docs/mobilityexpress.md`). |

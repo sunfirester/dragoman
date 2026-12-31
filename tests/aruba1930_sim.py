@@ -82,12 +82,14 @@ def mib(poe_off=(), vlans=(1, 10, 20, 70), extra_lag=(), env=True, temp=73, fan_
             f"{a.SW_AUTONEG}.{i}": 2 if i > COPPER else 1,
             f"{a.SW_SPEED}.{i}": 0,
             f"{a.SW_DUPLEX}.{i}": 3,
+            f"{a.ACTOR_KEY}.{i}": 0,
+            f"{a.ACTOR_STATE}.{i}": a.LACP_PASSIVE,
         }
         if lbd:
             m |= {f"{a.LBD_ADMIN}.{i}": 2, f"{a.LBD_OPER}.{i}": 1}
     for i in range(1000, 1016):
         m |= {f"{IF}.2.{i}": f"TRK{i - 999}".encode(), f"{IF}.3.{i}": 161, f"{IF}.7.{i}": 1, f"{IF}.8.{i}": 6,
-              f"{D1D}.1.4.1.2.{i}": i}
+              f"{D1D}.1.4.1.2.{i}": i, f"{D1Q}.5.1.1.{i}": 1}
     for p in range(1, COPPER + 1):
         active = p in (25, 35) and p not in poe_off
         m |= {
@@ -194,6 +196,15 @@ class Switch(threading.Thread):
                         other_vid = int(other_o.rpartition(".")[2])
                         if other_vid != vid and (new_val & int.from_bytes(other_v, "big")):
                             return 8
+
+        # Simulate ifStackStatus attaching/detaching LAG members on TRK1..16
+        for o, v in binds:
+            if o.startswith(a.IF_STACK + "."):
+                higher, lower = o[len(a.IF_STACK) + 1:].split(".")
+                if v == 4:
+                    self.mib[f"{snmp.LAG_OF}.{lower}"] = int(higher)
+                elif v == 6:
+                    self.mib[f"{snmp.LAG_OF}.{lower}"] = int(lower)
 
         for o, v in binds:
             if not o.startswith(a.ROW + "."):

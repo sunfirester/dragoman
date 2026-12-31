@@ -746,6 +746,9 @@ SPEC = [
     Setting("ARUBA1930_MGMT_VLAN", "", "snmp", mgmt_vlan,
             "How the agent reaches the switch over the uplink: `untagged`, or the number of the tagged VLAN. Unset: not known, "
             "so no tagged VLAN may leave the uplink. A wrong value can cut the switch off.", empty_ok=True),
+    Setting("ARUBA1930_LACP", "0", "snmp", choice("0", "1"),
+            "`1` enables experimental LACP link aggregation via `ifStackStatus` and `dot3adAggPort` (simulated only; not tested "
+            "against a bonded peer on hardware). `0` leaves existing LAG member ports read-only."),
     # Cisco Mobility Express backend (one access point, read-only)
     Setting("MOBILITYEXPRESS_HOST", None, "mobilityexpress", host,
             "The Mobility Express's own address (its web page's), not the access point's.", required=True),
